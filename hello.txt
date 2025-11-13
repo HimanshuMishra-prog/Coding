@@ -1,0 +1,116 @@
+#include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
+#include <sys/mman.h>
+#include <stdint.h>
+#include <string.h>
+#include <signal.h>
+
+// Struct B: The data we want to protect
+typedef struct {
+    int id;
+    char data[64];
+} StructB;
+
+// Struct A: Holds a pointer to Struct B
+typedef struct {
+    int a_id;
+    StructB *b_ptr; // This is the "reference" to B
+} StructA;
+
+// A simple signal handler to catch the crash
+void signal_handler(int sig, siginfo_t *si, void *context) {
+    printf("\n--- MEMORY VIOLATION CAUGHT! ---\n");
+    printf("Caught segfault trying to write to read-only memory.\n");
+    printf("Address that caused the fault: %p\n", si->si_addr);
+    _exit(EXIT_FAILURE);
+}
+
+int main() {
+    // --- 0. Register Signal Handler ---
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(struct sigaction));
+    sa.sa_flags = SA_SIGINFO;
+    sa.sa_sigaction = signal_handler;
+    sigaction(SIGSEGV, &sa, NULL);
+
+    // Get the system page size
+    long page_size = sysconf(_SC_PAGESIZE);
+    if (page_size == -1) {
+        perror("sysconf");
+        return 1;
+    }
+
+    // --- 1. Allocate A and B in normal memory (heap) ---
+    StructA *my_a = (StructA *)malloc(sizeof(StructA));
+    StructB *original_b_location = (StructB *)malloc(sizeof(StructB));
+
+    if (my_a == NULL || original_b_location == NULL) {
+        printf("Failed to allocate initial memory\n");
+        return 1;
+    }
+
+    // --- 2. Initialize data and link them ---
+    my_a->a_id = 101;
+    my_a->b_ptr = original_b_location; // A now points to B
+
+    my_a->b_ptr->id = 999;
+    strcpy(my_a->b_ptr->data, "This is the original, unprotected data");
+
+    // --- 3. Print their initial locations ---
+    printf("--- INITIAL STATE ---\n");
+    printf("Struct A is at address:         %p\n", (void *)my_a);
+    printf("A->b_ptr points to (original):  %p\n", (void *)my_a->b_ptr);
+    printf("Data at A->b_ptr: %d, '%s'\n", my_a->b_ptr->id, my_a->b_ptr->data);
+
+    // --- 4. Move B's data to a new, protected mmap location ---
+    printf("\n--- MOVING B TO PROTECTED MEMORY ---\n");
+
+    // 4a. Allocate a new page-aligned block from mmap
+    void *mmap_block = mmap(NULL, page_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (mmap_block == MAP_FAILED) {
+        perror("mmap");
+        return 1;
+    }
+
+    // 4b. Cast this new block to be our new StructB location
+    StructB *new_b_location = (StructB *)mmap_block;
+
+    // 4c. Copy the data from the old location to the new one
+    memcpy(new_b_location, my_a->b_ptr, sizeof(StructB));
+
+    // 4d. Free the old memory
+    free(original_b_location);
+
+    // 4e. Update A's pointer to the new, protected location
+    my_a->b_ptr = new_b_location;
+
+    // --- 5. Make the new mmap location read-only ---
+    if (mprotect(mmap_block, page_size, PROT_READ) == -1) {
+        perror("mprotect");
+        return 1;
+    }
+    printf("New location is now READ-ONLY.\n");
+
+    // --- 6. Print the new addresses ---
+    printf("\n--- FINAL STATE ---\n");
+    printf("Struct A is (still) at address: %p\n", (void *)my_a);
+    printf("A->b_ptr now points to (new):   %p\n", (void *)my_a->b_ptr);
+    printf("Data at A->b_ptr: %d, '%s'\n", my_a->b_ptr->id, my_a->b_ptr->data);
+
+    // --- 7. Prove it's protected ---
+    printf("\n--- TESTING PROTECTION ---\n");
+    printf("Attempting to write to A->b_ptr->id...\n");
+    fflush(stdout);
+
+    // This line will cause a segmentation fault
+    my_a->b_ptr->id = 12345;
+
+    // This code will not be reached
+    printf("Write was successful (This should not appear!)\n");
+
+    // --- Cleanup ---
+    munmap(mmap_block, page_size);
+    free(my_a);
+    return 0;
+}
